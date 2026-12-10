@@ -24,19 +24,36 @@ module lint -> module deploy --wait -> module test -> module undeploy
 
 The deploy and test commands are intentionally delegated to
 `odh-platform-tools`, whose test command delegates the live checks to the
-shared utilities TCK. The `module undeploy` call runs from an exit trap after a
-successful deployment, including when the TCK fails.
+shared utilities TCK. The `module undeploy` call runs from an exit trap after
+a successful deployment, including when the TCK fails.
+
+Pass `--leave-deployed` when another pipeline step must run against the
+installed module. In that mode the harness still runs lint, deploy, and the
+core TCK, but leaves cleanup to `undeploy.sh` (normally invoked from a Tekton
+`finally` task). This keeps the module present for post-core tests while also
+covering core-TCK and post-core failures.
 
 A module-specific outer pipeline remains responsible for source checkout,
 image-source preparation, cluster provisioning, pull credentials, and final
 cluster reclamation. Other module operators can reuse this harness by
 providing their own definition, instance fixture, and related-image adapter.
+The model-registry POC additionally applies `modelregistry-instance.yaml` for
+its post-core shift-left test; that fixture is module-specific, not part of the
+generic harness contract.
+
+`undeploy.sh` is the cleanup-only companion for deferred cleanup. It only
+needs the cluster kubeconfig and the module name; it does not need the source
+checkout or module definition.
 
 `local-pipelinerun.yaml` is a non-Konflux simulation fixture. It clones the
 pushed module revision, creates an in-cluster kubeconfig from the TaskRun
-service account, runs the harness, and omits Snapshot/HCP provisioning. It
-requires a temporary service account with the permissions needed by
-platform-tools; remove that account and its bindings after the run.
+service account, runs the generic TCK, applies the shift-left
+`ModelRegistry` fixture, runs the pinned `model-registry-testops` image, and
+cleans up both the operand and module. It omits Snapshot/HCP provisioning.
+Override the `source-revision` PipelineRun parameter with the pushed commit
+that contains these files; the checked-in default is only a historical POC
+revision. It requires a temporary service account with the permissions needed
+by platform-tools; remove that account and its bindings after the run.
 
 Build the tools image with `Dockerfile.platform-tools` and use a digest-pinned
 reference in real CI. The defaults in the example PipelineRun are temporary

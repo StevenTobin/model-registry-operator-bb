@@ -16,6 +16,18 @@ set -euo pipefail
 : "${CLEANUP_TIMEOUT:=5m}"
 : "${ARTIFACTS_DIR:=artifacts}"
 
+cleanup_enabled=true
+case "${1:-}" in
+    "") ;;
+    --leave-deployed)
+        cleanup_enabled=false
+        ;;
+    *)
+        echo "Usage: $0 [--leave-deployed]" >&2
+        exit 2
+        ;;
+esac
+
 mkdir -p "$ARTIFACTS_DIR/diagnostics"
 
 junit_report="$ARTIFACTS_DIR/module-tck.xml"
@@ -40,7 +52,7 @@ finish() {
     run_status=$?
     set +e
 
-    if [[ "$cleanup_needed" == true ]]; then
+    if [[ "$cleanup_enabled" == true && "$cleanup_needed" == true ]]; then
         "$TOOLS_BIN" module undeploy "$MODULE_NAME" \
             --timeout "$CLEANUP_TIMEOUT" \
             --output json > "$cleanup_report" 2>&1

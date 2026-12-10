@@ -41,6 +41,9 @@ The two operand Components have push pipelines only.
   ConfigMap read by the AI Hub controller.
 - `../module-tck/instance.yaml` is the test-owned `AIHub/default-aihub` fixture. The generic
   TCK creates and UID-safely removes it; `module deploy` does not create it.
+- `../module-tck/modelregistry-instance.yaml` is the shift-left test-owned
+  `ModelRegistry/modelregistry-sample` fixture. It is applied only after the
+  core TCK succeeds and is deleted in the cleanup finally task.
 - After confirming the tenant's legacy nudging path, direct each PoC operand
   Component's `spec.build-nudges-ref` to `poc-ai-hub-operator`. Limit Renovate
   file matching to `^release-nudge\.yaml$` and check that the bot targets the
@@ -57,6 +60,11 @@ module POC. It runs:
 3. `odh-platform-tools module test --instance` using the shared utilities TCK;
 4. JSON, JUnit, and diagnostics artifact collection; and
 5. `odh-platform-tools module undeploy` cleanup.
+
+The HCP PipelineRun uses `run.sh --leave-deployed` for the core TCK, then
+runs the digest-pinned `model-registry-testops` image, and finally invokes
+`odh-platform-tools module undeploy` from a Tekton `finally` task. The cleanup
+runs before HCP claim reclamation and also runs when either test fails.
 
 `Dockerfile.platform-tools` builds the pinned tools image used by the harness.
 The Konflux-specific outer pipeline still owns Snapshot validation, HCP
@@ -87,8 +95,24 @@ cluster-backed test. It needs these scenario parameters under `spec.params`.
 
 The cluster-backed PipelineRun keeps the Konflux Snapshot and HCP lifecycle
 steps, but deployment and verification are handled by platform-tools and the
-shared utilities TCK. The POC preserves HCP reclamation in `finally`; the
-module harness performs module cleanup before that cluster-level safety net.
+shared utilities TCK. The post-core shift-left step invokes the Python E2E
+suite in `quay.io/opendatahub/model-registry-testops` directly rather than
+using its `test-e2e-odh` Make target: that target assumes a `default-dsc` and
+hard-codes a platform route. The pipeline discovers the Model Registry Route
+from the module cluster and passes `MR_URL`, `AUTH_TOKEN`, and PostgreSQL
+cleanup settings to the image.
+
+The default selection is the API/CRUD suite that only requires the generated
+Model Registry and PostgreSQL resources. Tests requiring Hugging Face TLS,
+S3, or an OCI registry are excluded until those external services and
+credentials are provisioned in the test cluster.
+
+The module cleanup runs in `finally` before HCP reclamation. The shift-left
+suite requires a ready Model Registry instance and a Route labelled
+`app.kubernetes.io/component=model-registry`; the pipeline applies
+`../module-tck/modelregistry-instance.yaml` after the core TCK and deletes it
+in the cleanup finally task. The POC preserves HCP reclamation as the final
+cluster-level safety net.
 
 The AI Hub overlay also contains the Catalog CRD. Platform-tools undeploy
 removes the definition-backed AIHub CRD and installation, but deliberately does

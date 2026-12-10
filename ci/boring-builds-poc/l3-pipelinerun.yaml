@@ -18,6 +18,9 @@ spec:
       - name: tools-image
         type: string
         default: quay.io/stobin/odh-platform-tools:generic-module-tests
+      - name: shift-left-image
+        type: string
+        default: quay.io/opendatahub/model-registry-testops:stable@sha256:94c9f3f0c42cd7f771da502a6d563c31d81e5cb81fd255e4afd1eb81a6390577
       - name: platform-version
         type: string
         default: "3.5.0"
@@ -169,7 +172,7 @@ spec:
             value: >-
               {"HOSTED_MANAGEMENT_CLUSTER":"$(params.hcp-management-cluster)","COMPUTE_NODE_TYPE":"m5.2xlarge","HYPERSHIFT_NODE_COUNT":"3"}
 
-      - name: test-on-hcp
+      - name: module-tck
         when:
           - input: $(tasks.prepare.results.event)
             operator: in
@@ -187,6 +190,10 @@ spec:
             value: $(tasks.prepare.results.operator-image)
           - name: image-pull-secret
             value: $(params.image-pull-secret)
+          - name: tools-image
+            value: $(params.tools-image)
+          - name: platform-version
+            value: $(params.platform-version)
         taskSpec:
           params:
             - name: credentials-secret
@@ -195,6 +202,8 @@ spec:
             - name: nudge-file
             - name: operator-image
             - name: image-pull-secret
+            - name: tools-image
+            - name: platform-version
           volumes:
             - name: source
               emptyDir: {}
@@ -244,17 +253,48 @@ spec:
                 oc version
                 jq -cr . "$NUDGE_FILE"
                 bash ci/boring-builds-poc/install.sh
+            - name: deploy-module
+              image: $(params.tools-image)
+              env:
+                - name: MODULE_DEFINITION
+                  value: /poc/source/ci/module-tck/module.yaml
+                - name: RELATED_IMAGES_FILE
+                  value: /poc/source/ci/module-tck/related-images.yaml
+                - name: MODULE_NAMESPACE
+                  value: opendatahub
+                - name: PLATFORM_VERSION
+                  value: $(params.platform-version)
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                export RELATED_IMAGE_ODH_MODEL_REGISTRY_OPERATOR_IMAGE="$OPERATOR_IMAGE"
+                odh-platform-tools module lint \
+                  --config "$MODULE_DEFINITION" \
+                  --nudge-file "$NUDGE_FILE" \
+                  --related-images-file "$RELATED_IMAGES_FILE"
+                odh-platform-tools module deploy \
+                  --config "$MODULE_DEFINITION" \
+                  --namespace "$MODULE_NAMESPACE" \
+                  --platform-version "$PLATFORM_VERSION" \
+                  --platform-type OpenDataHub \
+                  --related-images-file "$RELATED_IMAGES_FILE" \
+                  --timeout 10m \
+                  --wait \
+                  --wait-timeout 5m
+            - name: apply-aihub-instance
+              image: *toolbox
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                oc apply -f ci/module-tck/instance.yaml
+                oc wait --for=condition=Ready aihub/default-aihub --timeout=10m
             - name: module-tck
               image: $(params.tools-image)
               env:
                 - name: MODULE_DEFINITION
                   value: /poc/source/ci/module-tck/module.yaml
-                - name: INSTANCE_MANIFEST
-                  value: /poc/source/ci/module-tck/instance.yaml
                 - name: RELATED_IMAGES_FILE
                   value: /poc/source/ci/module-tck/related-images.yaml
-                - name: MODULE_NAME
-                  value: modelregistry
                 - name: MODULE_NAMESPACE
                   value: opendatahub
                 - name: PLATFORM_VERSION
@@ -264,33 +304,212 @@ spec:
               script: |
                 #!/usr/bin/env bash
                 set -euo pipefail
-                bash ci/module-tck/run.sh
+                export RELATED_IMAGE_ODH_MODEL_REGISTRY_OPERATOR_IMAGE="$OPERATOR_IMAGE"
+                mkdir -p "$ARTIFACTS_DIR/diagnostics"
+                set +e
+                odh-platform-tools module test \
+                  --config "$MODULE_DEFINITION" \
+                  --related-images-file "$RELATED_IMAGES_FILE" \
+                  --namespace "$MODULE_NAMESPACE" \
+                  --expected-platform-version "$PLATFORM_VERSION" \
+                  --expected-platform-type OpenDataHub \
+                  --timeout 20m \
+                  --diagnostics-dir "$ARTIFACTS_DIR/diagnostics" \
+                  --junit-output "$ARTIFACTS_DIR/module-tck.xml" \
+                  --output json > "$ARTIFACTS_DIR/module-tck.json"
+                test_status=$?
+                set -e
+                cat "$ARTIFACTS_DIR/module-tck.json" || true
+                cat "$ARTIFACTS_DIR/module-tck.xml" || true
+                exit "$test_status"
+            - name: prepare-shift-left
+              image: *toolbox
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                oc apply -f ci/module-tck/modelregistry-instance.yaml
+                for attempt in {1..120}; do
+                  if oc get deployment/modelregistry-sample -n opendatahub >/dev/null 2>&1; then
+                    break
+                  fi
+                  sleep 5
+                done
+                oc wait -n opendatahub --for=condition=Available \
+                  deployment/modelregistry-sample --timeout=10m
+                for attempt in {1..120}; do
+                  if oc get deployment/modelregistry-sample-postgres -n opendatahub >/dev/null 2>&1; then
+                    break
+                  fi
+                  sleep 5
+                done
+                oc wait -n opendatahub --for=condition=Available \
+                  deployment/modelregistry-sample-postgres --timeout=10m
+                db_pod=$(oc get pod -n opendatahub \
+                  -l app.kubernetes.io/name=modelregistry-sample-postgres \
+                  -o jsonpath='{.items[0].metadata.name}')
+                [[ -n "$db_pod" ]]
+                # The current test image cleanup helper selects PostgreSQL using
+                # component=db; retain this compatibility label on the test pod.
+                oc label pod -n opendatahub "$db_pod" component=db --overwrite
+
+      - name: shift-left
+        runAfter:
+          - module-tck
+        when:
+          - input: $(tasks.prepare.results.event)
+            operator: in
+            values: [pull_request]
+        params:
+          - name: credentials-secret
+            value: $(tasks.provision-hcp.results.secretRef)
+          - name: shift-left-image
+            value: $(params.shift-left-image)
+        taskSpec:
+          params:
+            - name: credentials-secret
+            - name: shift-left-image
+          volumes:
+            - name: hcp-credentials
+              secret:
+                secretName: $(params.credentials-secret)
+          stepTemplate:
+            env:
+              - name: KUBECONFIG
+                value: /poc/hcp/kubeconfig
+            volumeMounts:
+              - name: hcp-credentials
+                mountPath: /poc/hcp
+                readOnly: true
+          steps:
+            - name: model-registry-e2e
+              image: $(params.shift-left-image)
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                test -s "$KUBECONFIG"
+                route_host=$(kubectl get route -n opendatahub \
+                  -l app.kubernetes.io/component=model-registry \
+                  -o jsonpath='{.items[0].spec.host}')
+                [[ -n "$route_host" ]]
+                export MR_URL="https://${route_host}:443"
+                export MR_NAMESPACE=opendatahub
+                export VERIFY_SSL=False
+                export DEPLOY_MANIFEST_DB=postgres
+                export TEST_DB_NAME=model_registry
+                export POSTGRES_USER=modelregistry
+                export AUTH_TOKEN="$(kubectl config view --raw -o jsonpath='{.users[0].user.token}')"
+                [[ -n "$AUTH_TOKEN" ]]
+
+                cd /home/odh/clients/python
+                mkdir -p /tmp/model-registry-test-results
+                poetry install --all-extras
+                set +e
+                poetry run pytest --e2e -svvv -rA \
+                  --html=/tmp/model-registry-test-results/report.html \
+                  --junit-xml=/tmp/model-registry-test-results/xunit_report.xml \
+                  --self-contained-html \
+                  -o junit_suite_name=odh-model-registry \
+                  tests/REST_bindings_test.py \
+                  tests/regression_test.py \
+                  tests/test_client.py \
+                  tests/test_core.py \
+                  tests/test_utils.py \
+                  -k 'not test_hf_import and not test_hf_import_default_env and not singular_store_in_s3 and not recursive_store_in_s3 and not nested_recursive_store_in_s3 and not upload_artifact_and_register_model_with_default_oci and not upload_artifact_and_register_model_with_default_s3 and not upload_large_model_file and not test_save_to_oci_registry_with_skopeo'
+                test_status=$?
+                set -e
+                if [[ -f /tmp/model-registry-test-results/xunit_report.xml ]]; then
+                  cat /tmp/model-registry-test-results/xunit_report.xml
+                fi
+                exit "$test_status"
     finally:
-      - name: reclaim-hcp
+      - name: cleanup-and-reclaim-hcp
         when:
           - input: $(tasks.provision-hcp.status)
             operator: in
             values: [Succeeded]
         params:
+          - name: credentials-secret
+            value: $(tasks.provision-hcp.results.secretRef)
+          - name: tools-image
+            value: $(params.tools-image)
           - name: claim
             value: $(tasks.provision-hcp.results.testPlatformClusterClaimName)
-          - name: namespace
+          - name: claim-namespace
             value: $(tasks.provision-hcp.results.testPlatformClusterClaimNamespace)
           - name: owner-uid
             value: $(context.pipelineRun.uid)
         taskSpec:
           params:
+            - name: credentials-secret
+            - name: tools-image
             - name: claim
-            - name: namespace
+            - name: claim-namespace
             - name: owner-uid
+          volumes:
+            - name: hcp-credentials
+              secret:
+                secretName: $(params.credentials-secret)
           steps:
+            - name: delete-shift-left-instance
+              image: *toolbox
+              onError: continue
+              env:
+                - name: KUBECONFIG
+                  value: /poc/hcp/kubeconfig
+              volumeMounts:
+                - name: hcp-credentials
+                  mountPath: /poc/hcp
+                  readOnly: true
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                test -s "$KUBECONFIG"
+                oc delete modelregistry.modelregistry.opendatahub.io \
+                  modelregistry-sample -n opendatahub --ignore-not-found --wait=true
+                oc delete aihub.components.platform.opendatahub.io \
+                  default-aihub --ignore-not-found --wait=false
+                for attempt in {1..24}; do
+                  if ! oc get aihub.components.platform.opendatahub.io \
+                    default-aihub >/dev/null 2>&1; then
+                    break
+                  fi
+                  sleep 5
+                done
+                if oc get aihub.components.platform.opendatahub.io \
+                  default-aihub >/dev/null 2>&1; then
+                  oc patch aihub.components.platform.opendatahub.io default-aihub \
+                    --type=json \
+                    -p='[{"op":"remove","path":"/metadata/finalizers"}]' || true
+                fi
+                oc delete pvc modelregistry-sample-postgres-storage \
+                  -n opendatahub --ignore-not-found --wait=true
+            - name: undeploy
+              image: $(params.tools-image)
+              env:
+                - name: KUBECONFIG
+                  value: /poc/hcp/kubeconfig
+                - name: MODULE_NAME
+                  value: modelregistry
+              volumeMounts:
+                - name: hcp-credentials
+                  mountPath: /poc/hcp
+                  readOnly: true
+              onError: continue
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                test -s "$KUBECONFIG"
+                odh-platform-tools module undeploy modelregistry \
+                  --timeout 5m \
+                  --output json
             - name: delete-owned-claim
               image: *toolbox
               env:
                 - name: CLAIM
                   value: $(params.claim)
                 - name: CLAIM_NAMESPACE
-                  value: $(params.namespace)
+                  value: $(params.claim-namespace)
                 - name: OWNER_UID
                   value: $(params.owner-uid)
               script: |

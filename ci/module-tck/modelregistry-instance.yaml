@@ -1,0 +1,12 @@
+apiVersion: modelregistry.opendatahub.io/v1beta1
+kind: ModelRegistry
+metadata:
+  name: modelregistry-sample
+  namespace: opendatahub
+  labels:
+    app.kubernetes.io/part-of: model-registry-module-tck
+spec:
+  rest:
+    port: 8080
+  postgres:
+    generateDeployment: true

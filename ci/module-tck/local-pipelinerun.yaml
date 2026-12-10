@@ -8,14 +8,30 @@ metadata:
     app.kubernetes.io/part-of: model-registry-operator
 spec:
   timeouts:
-    pipeline: 35m
-    tasks: 30m
+    pipeline: 60m
+    tasks: 50m
+    finally: 10m
   taskRunTemplate:
     serviceAccountName: module-tck-deployer
   pipelineSpec:
+    params:
+      - name: tools-image
+        type: string
+        default: quay.io/stobin/odh-platform-tools:generic-module-tests
+      - name: shift-left-image
+        type: string
+        default: quay.io/opendatahub/model-registry-testops:stable@sha256:94c9f3f0c42cd7f771da502a6d563c31d81e5cb81fd255e4afd1eb81a6390577
+      - name: source-revision
+        type: string
+        default: 5b425d76c38642939f283fdb6e0850e1d03787c8
     tasks:
       - name: module-tck
+        params:
+          - name: tools-image
+            value: $(params.tools-image)
         taskSpec:
+          params:
+            - name: tools-image
           volumes:
             - name: source
               emptyDir: {}
@@ -26,7 +42,7 @@ spec:
               - name: SOURCE_URL
                 value: https://github.com/StevenTobin/model-registry-operator-bb.git
               - name: SOURCE_REVISION
-                value: 5970ee77000888197745489b151c7e8f1407e6d9
+                value: $(params.source-revision)
               - name: OPERATOR_IMAGE
                 value: quay.io/opendatahub/model-registry-operator:latest
               - name: PLATFORM_VERSION
@@ -47,6 +63,7 @@ spec:
                 value: opendatahub
               - name: ARTIFACTS_DIR
                 value: /poc/source/artifacts
+
             volumeMounts:
               - name: source
                 mountPath: /poc/source
@@ -91,9 +108,257 @@ spec:
                   ci/module-tck/related-images.yaml \
                   ci/module-tck/related-images.yaml \
                   ci/module-tck/module.yaml
-            - name: run-module-tck
-              image: quay.io/stobin/odh-platform-tools:generic-module-tests
+            - name: deploy-module
+              image: $(params.tools-image)
               script: |
                 #!/usr/bin/env bash
                 set -euo pipefail
-                bash ci/module-tck/run.sh
+                export RELATED_IMAGE_ODH_MODEL_REGISTRY_OPERATOR_IMAGE="$OPERATOR_IMAGE"
+
+                odh-platform-tools module lint \
+                  --config "$MODULE_DEFINITION" \
+                  --nudge-file "$NUDGE_FILE" \
+                  --related-images-file "$RELATED_IMAGES_FILE"
+                odh-platform-tools module deploy \
+                  --config "$MODULE_DEFINITION" \
+                  --namespace "$MODULE_NAMESPACE" \
+                  --platform-version "$PLATFORM_VERSION" \
+                  --platform-type OpenDataHub \
+                  --related-images-file "$RELATED_IMAGES_FILE" \
+                  --timeout 10m \
+                  --wait \
+                  --wait-timeout 5m
+            - name: apply-aihub-instance
+              image: quay.io/konflux-ci/konflux-test:stable@sha256:09328e5f47da168ffe951ec9c4242cd6761e61e0a235df1bba3f5158e757446d
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                oc apply -f "$INSTANCE_MANIFEST"
+                oc wait --for=condition=Ready aihub/default-aihub --timeout=10m
+            - name: module-tck
+              image: $(params.tools-image)
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                export RELATED_IMAGE_ODH_MODEL_REGISTRY_OPERATOR_IMAGE="$OPERATOR_IMAGE"
+                mkdir -p "$ARTIFACTS_DIR/diagnostics"
+                set +e
+                odh-platform-tools module test \
+                  --config "$MODULE_DEFINITION" \
+                  --related-images-file "$RELATED_IMAGES_FILE" \
+                  --namespace "$MODULE_NAMESPACE" \
+                  --expected-platform-version "$PLATFORM_VERSION" \
+                  --expected-platform-type OpenDataHub \
+                  --timeout 20m \
+                  --diagnostics-dir "$ARTIFACTS_DIR/diagnostics" \
+                  --junit-output "$ARTIFACTS_DIR/module-tck.xml" \
+                  --output json > "$ARTIFACTS_DIR/module-tck.json"
+                test_status=$?
+                set -e
+                cat "$ARTIFACTS_DIR/module-tck.json" || true
+                cat "$ARTIFACTS_DIR/module-tck.xml" || true
+                exit "$test_status"
+            - name: prepare-shift-left
+              image: quay.io/konflux-ci/konflux-test:stable@sha256:09328e5f47da168ffe951ec9c4242cd6761e61e0a235df1bba3f5158e757446d
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                cat <<'EOF' | oc apply -f -
+                apiVersion: modelregistry.opendatahub.io/v1beta1
+                kind: ModelRegistry
+                metadata:
+                  name: modelregistry-sample
+                  namespace: opendatahub
+                  labels:
+                    app.kubernetes.io/part-of: model-registry-module-tck
+                spec:
+                  rest:
+                    port: 8080
+                  postgres:
+                    generateDeployment: true
+                EOF
+                for attempt in {1..120}; do
+                  if oc get deployment/modelregistry-sample -n opendatahub >/dev/null 2>&1; then
+                    break
+                  fi
+                  sleep 5
+                done
+                oc wait -n opendatahub --for=condition=Available \
+                  deployment/modelregistry-sample --timeout=10m
+                for attempt in {1..120}; do
+                  if oc get deployment/modelregistry-sample-postgres -n opendatahub >/dev/null 2>&1; then
+                    break
+                  fi
+                  sleep 5
+                done
+                oc wait -n opendatahub --for=condition=Available \
+                  deployment/modelregistry-sample-postgres --timeout=10m
+                db_pod=$(oc get pod -n opendatahub \
+                  -l app.kubernetes.io/name=modelregistry-sample-postgres \
+                  -o jsonpath='{.items[0].metadata.name}')
+                [[ -n "$db_pod" ]]
+                oc label pod -n opendatahub "$db_pod" component=db --overwrite
+
+      - name: shift-left
+        runAfter:
+          - module-tck
+        params:
+          - name: shift-left-image
+            value: $(params.shift-left-image)
+        taskSpec:
+          params:
+            - name: shift-left-image
+          volumes:
+            - name: kubeconfig
+              emptyDir: {}
+          stepTemplate:
+            env:
+              - name: KUBECONFIG
+                value: /poc/kubeconfig
+            volumeMounts:
+              - name: kubeconfig
+                mountPath: /poc
+          steps:
+            - name: model-registry-e2e
+              image: $(params.shift-left-image)
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                cat > "$KUBECONFIG" <<EOF
+                apiVersion: v1
+                kind: Config
+                clusters:
+                - name: in-cluster
+                  cluster:
+                    server: https://kubernetes.default.svc
+                    certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+                contexts:
+                - name: in-cluster
+                  context:
+                    cluster: in-cluster
+                    namespace: module-tck
+                    user: module-tck-deployer
+                current-context: in-cluster
+                users:
+                - name: module-tck-deployer
+                  user:
+                    token: $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+                EOF
+
+                test -s "$KUBECONFIG"
+                route_host=$(kubectl get route -n opendatahub \
+                  -l app.kubernetes.io/component=model-registry \
+                  -o jsonpath='{.items[0].spec.host}')
+                [[ -n "$route_host" ]]
+                export MR_URL="https://${route_host}:443"
+                export MR_NAMESPACE=opendatahub
+                export VERIFY_SSL=False
+                export DEPLOY_MANIFEST_DB=postgres
+                export TEST_DB_NAME=model_registry
+                export POSTGRES_USER=modelregistry
+                export AUTH_TOKEN="$(kubectl config view --raw -o jsonpath='{.users[0].user.token}')"
+                [[ -n "$AUTH_TOKEN" ]]
+
+                cd /home/odh/clients/python
+                mkdir -p /tmp/model-registry-test-results
+                poetry install --all-extras
+                set +e
+                poetry run pytest --e2e -svvv -rA \
+                  --html=/tmp/model-registry-test-results/report.html \
+                  --junit-xml=/tmp/model-registry-test-results/xunit_report.xml \
+                  --self-contained-html \
+                  -o junit_suite_name=odh-model-registry \
+                  tests/REST_bindings_test.py \
+                  tests/regression_test.py \
+                  tests/test_client.py \
+                  tests/test_core.py \
+                  tests/test_utils.py \
+                  -k 'not test_hf_import and not test_hf_import_default_env and not singular_store_in_s3 and not recursive_store_in_s3 and not nested_recursive_store_in_s3 and not upload_artifact_and_register_model_with_default_oci and not upload_artifact_and_register_model_with_default_s3 and not upload_large_model_file and not test_save_to_oci_registry_with_skopeo'
+                test_status=$?
+                set -e
+                if [[ -f /tmp/model-registry-test-results/xunit_report.xml ]]; then
+                  cat /tmp/model-registry-test-results/xunit_report.xml
+                fi
+                exit "$test_status"
+    finally:
+      - name: cleanup-module
+        params:
+          - name: tools-image
+            value: $(params.tools-image)
+        taskSpec:
+          params:
+            - name: tools-image
+          volumes:
+            - name: kubeconfig
+              emptyDir: {}
+          steps:
+            - name: delete-shift-left-instance
+              image: quay.io/konflux-ci/konflux-test:stable@sha256:09328e5f47da168ffe951ec9c4242cd6761e61e0a235df1bba3f5158e757446d
+              onError: continue
+              env:
+                - name: KUBECONFIG
+                  value: /poc/kubeconfig
+              volumeMounts:
+                - name: kubeconfig
+                  mountPath: /poc
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                cat > "$KUBECONFIG" <<EOF
+                apiVersion: v1
+                kind: Config
+                clusters:
+                - name: in-cluster
+                  cluster:
+                    server: https://kubernetes.default.svc
+                    certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+                contexts:
+                - name: in-cluster
+                  context:
+                    cluster: in-cluster
+                    namespace: module-tck
+                    user: module-tck-deployer
+                current-context: in-cluster
+                users:
+                - name: module-tck-deployer
+                  user:
+                    token: $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+                EOF
+
+                oc delete modelregistry.modelregistry.opendatahub.io \
+                  modelregistry-sample -n opendatahub --ignore-not-found --wait=true
+                oc delete aihub.components.platform.opendatahub.io \
+                  default-aihub --ignore-not-found --wait=false
+                for attempt in {1..24}; do
+                  if ! oc get aihub.components.platform.opendatahub.io \
+                    default-aihub >/dev/null 2>&1; then
+                    break
+                  fi
+                  sleep 5
+                done
+                if oc get aihub.components.platform.opendatahub.io \
+                  default-aihub >/dev/null 2>&1; then
+                  oc patch aihub.components.platform.opendatahub.io default-aihub \
+                    --type=json \
+                    -p='[{"op":"remove","path":"/metadata/finalizers"}]' || true
+                fi
+                oc delete pvc modelregistry-sample-postgres-storage \
+                  -n opendatahub --ignore-not-found --wait=true
+            - name: undeploy
+              image: $(params.tools-image)
+              onError: continue
+              env:
+                - name: KUBECONFIG
+                  value: /poc/kubeconfig
+              volumeMounts:
+                - name: kubeconfig
+                  mountPath: /poc
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                test -s "$KUBECONFIG"
+                odh-platform-tools module undeploy modelregistry \
+                  --timeout 5m \
+                  --output json
